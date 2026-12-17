@@ -11,6 +11,11 @@ SECTIONS
     .text : { *(.text*) } :text
     .rodata : { *(.rodata*) } :text
     .data : { *(.data*) } :data
-    .bss : { *(COMMON) *(.bss*) } :data
+    .bss : {
+        __bss_start = .;
+        *(COMMON) *(.bss*)
+        __bss_end = .;
+    } :data
+    ASSERT(. <= 0x20000, "kernel data overlaps flat executable load address")
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
