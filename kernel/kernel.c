@@ -1,5 +1,6 @@
 #include "ramfs.h"
 #include "syscall.h"
+#include "mz.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -221,7 +222,8 @@ static void command_help(void)
     console_write_line("  cat <path>       Read a file", COLOR_DEFAULT);
     console_write_line("  write <path> ... Create or replace a file", COLOR_DEFAULT);
     console_write_line("  rm <path>        Remove a file from RAMFS", COLOR_DEFAULT);
-    console_write_line("  run <program>    Load and run a flat x86 binary", COLOR_DEFAULT);
+    console_write_line("  run <program>    Run a flat binary or DOS MZ executable", COLOR_DEFAULT);
+    console_write_line("                 DOS: 8086 subset + INT 20h / INT 21h", COLOR_GRAY);
     console_write_line("  colors           Show the 16-color VGA palette", COLOR_DEFAULT);
     console_write_line("  color <name>     Change the shell prompt color", COLOR_DEFAULT);
     console_write_line("  sysinfo          Show processor and system details", COLOR_DEFAULT);
@@ -346,7 +348,15 @@ static void execute_program(const char *name)
         return;
     }
     syscall_run(file->data, file->size);
-    if (syscall_last_exit_status())
+    if (syscall_last_exit_status() == MZ_ERR_FORMAT)
+        console_write_line("MZ: invalid or malformed executable", COLOR_RED);
+    else if (syscall_last_exit_status() == MZ_ERR_MEMORY)
+        console_write_line("MZ: executable exceeds available DOS memory", COLOR_RED);
+    else if (syscall_last_exit_status() == MZ_ERR_INSTRUCTION)
+        console_write_line("MZ: unsupported instruction or DOS interrupt", COLOR_RED);
+    else if (syscall_last_exit_status() == MZ_ERR_LIMIT)
+        console_write_line("MZ: instruction budget exhausted", COLOR_RED);
+    else if (syscall_last_exit_status())
         console_write_line("program exited with a non-zero status", COLOR_RED);
 }
 
@@ -445,7 +455,7 @@ static void run_command(char *line)
         console_write_line("Input:       PS/2 keyboard, polling", COLOR_DEFAULT);
         console_write_line("RAMFS:       16 volatile files, 2048 bytes each", COLOR_LIME);
         console_write_line("Syscalls:    int 0x80 (write, exit, calls, clear)", COLOR_PINK);
-        console_write_line("Execution:   flat binaries, shared kernel privilege", COLOR_YELLOW);
+        console_write_line("Execution:   flat binaries + interpreted 16-bit DOS MZ", COLOR_YELLOW);
     } else if (text_equal(command, "echo")) {
         console_write_line(argument, COLOR_LIME);
     } else if (text_equal(command, "clear")) {
@@ -547,7 +557,7 @@ void kernel_main(void)
     console_write_line("  Welcome to NEON//X86.", COLOR_LIME);
     console_write_line("  BIOS boot | 32-bit protected mode | VGA neon palette", COLOR_CYAN);
     console_write_line("  RAMFS mounted at / | flat x86 binaries in /bin", COLOR_PINK);
-    console_write_line("  Type 'help' to get started. Try 'run hello'.", COLOR_YELLOW);
+    console_write_line("  Type 'help' to get started. Try 'run hello.exe'.", COLOR_YELLOW);
     console_newline();
     prompt();
     keyboard_loop();

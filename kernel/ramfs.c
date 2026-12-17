@@ -95,5 +95,6 @@ void ramfs_init(void)
     }
     (void)ramfs_write("/bin/hello", ramfs_hello, sizeof(ramfs_hello));
     (void)ramfs_write("/bin/neofetch", ramfs_neofetch, sizeof(ramfs_neofetch));
+    (void)ramfs_write("/bin/hello.exe", ramfs_mzhello, sizeof(ramfs_mzhello));
     (void)ramfs_write("/README.txt", (const ramfs_u8 *)ramfs_readme, sizeof(ramfs_readme) - 1);
 }

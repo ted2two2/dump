@@ -1,10 +1,11 @@
 #include "syscall.h"
+#include "mz.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
 
-#define EXEC_ADDRESS 0x20000u
+#define EXEC_ADDRESS 0x120000u
 #define EXEC_CAPACITY 16384u
 #define IDT_ENTRIES 256
 
@@ -102,6 +103,12 @@ void syscall_run(const unsigned char *image, syscall_u32 size)
     syscall_u32 i;
     void (*entry)(void);
     volatile unsigned char *destination = (volatile unsigned char *)EXEC_ADDRESS;
+    if (mz_is_executable(image, size)) {
+        int code = 0;
+        int result = mz_run(image, size, &code);
+        exit_status = result == MZ_OK ? code : result;
+        return;
+    }
     if (!image || size == 0 || size > EXEC_CAPACITY) {
         exit_status = -1;
         return;
