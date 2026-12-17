@@ -8,7 +8,7 @@
 
 _start:
     cli
-    mov esp, 0x90000
+    mov esp, 0x0000f000
     cld
     xor eax, eax
     mov edi, __bss_start

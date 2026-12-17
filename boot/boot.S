@@ -103,6 +103,6 @@ protected_entry:
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    mov esp, 0x90000
+    mov esp, 0x0000f000
     mov eax, 0x10000
     jmp eax
