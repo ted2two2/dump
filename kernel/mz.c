@@ -153,6 +153,12 @@ static u16 pop(struct cpu *cpu)
     return value;
 }
 
+static void set_register8(struct cpu *cpu, u8 index, u8 value)
+{
+    struct operand reg = { 1, index, 0, 0 };
+    operand_write8(cpu, &reg, value);
+}
+
 static void set_szp(struct cpu *cpu, u16 value, int byte_operation)
 {
     u16 mask = byte_operation ? 0x00ffu : 0xffffu;
@@ -224,6 +230,123 @@ static int condition(const struct cpu *cpu, u8 code)
     }
 }
 
+static u16 shift_value(struct cpu *cpu, u16 value, u8 operation, u8 count, int byte_operation)
+{
+    u32 mask = byte_operation ? 0xffu : 0xffffu;
+    u32 sign = byte_operation ? 0x80u : 0x8000u;
+    u8 i;
+    u8 carry = (u8)(cpu->flags & FLAG_CF);
+    count &= 0x1fu;
+    if (!count) return value;
+    for (i = 0; i < count; ++i) {
+        switch (operation) {
+            case 0:
+                carry = (u8)((value & sign) != 0);
+                value = (u16)(((value << 1) | carry) & mask);
+                break;
+            case 1:
+                carry = (u8)(value & 1);
+                value = (u16)((value >> 1) | (carry ? sign : 0));
+                break;
+            case 2: {
+                u8 next = (u8)((value & sign) != 0);
+                value = (u16)(((value << 1) | carry) & mask);
+                carry = next;
+                break;
+            }
+            case 3: {
+                u8 next = (u8)(value & 1);
+                value = (u16)((value >> 1) | (carry ? sign : 0));
+                carry = next;
+                break;
+            }
+            case 4:
+            case 6:
+                carry = (u8)((value & sign) != 0);
+                value = (u16)((value << 1) & mask);
+                break;
+            case 5:
+                carry = (u8)(value & 1);
+                value >>= 1;
+                break;
+            case 7:
+                carry = (u8)(value & 1);
+                value = (u16)((value >> 1) | (value & sign));
+                break;
+            default:
+                cpu->failed = 1;
+                return 0;
+        }
+    }
+    cpu->flags = (u16)((cpu->flags & ~FLAG_CF) | (carry ? FLAG_CF : 0));
+    if (operation >= 4) set_szp(cpu, value, byte_operation);
+    if (count == 1) {
+        cpu->flags &= (u16)~FLAG_OF;
+        if (operation == 0 || operation == 2 || operation == 4 || operation == 6) {
+            if (((value & sign) != 0) != (carry != 0)) cpu->flags |= FLAG_OF;
+        } else if (operation == 1) {
+            if (((value & sign) != 0) != (carry != 0)) cpu->flags |= FLAG_OF;
+        } else if (operation == 5) {
+            if (value & sign) cpu->flags |= FLAG_OF;
+        }
+    }
+    return value;
+}
+
+static void string_instruction(struct cpu *cpu, u8 opcode, int segment_override, u8 repeat)
+{
+    u32 iterations = repeat ? cpu->r[CX] : 1;
+    u16 width = (opcode & 1) ? 2 : 1;
+    u16 source_segment = segment_override < 0 ? cpu->s[DS] : cpu->s[segment_override];
+    u16 delta = (cpu->flags & FLAG_DF) ? (u16)(0u - width) : width;
+    u32 i;
+    for (i = 0; i < iterations; ++i) {
+        u16 source_offset = cpu->r[SI];
+        u16 destination_offset = cpu->r[DI];
+        u16 source = width == 1 ? memory[physical(source_segment, source_offset)] :
+                     mem_read16(source_segment, source_offset);
+        u16 destination = width == 1 ? memory[physical(cpu->s[ES], destination_offset)] :
+                          mem_read16(cpu->s[ES], destination_offset);
+        switch (opcode & 0xfe) {
+            case 0xa4:
+                if (width == 1) memory[physical(cpu->s[ES], destination_offset)] = (u8)source;
+                else mem_write16(cpu->s[ES], destination_offset, source);
+                cpu->r[SI] = (u16)(cpu->r[SI] + delta);
+                cpu->r[DI] = (u16)(cpu->r[DI] + delta);
+                break;
+            case 0xa6:
+                (void)arithmetic(cpu, source, destination, 7, width == 1);
+                cpu->r[SI] = (u16)(cpu->r[SI] + delta);
+                cpu->r[DI] = (u16)(cpu->r[DI] + delta);
+                break;
+            case 0xaa:
+                if (width == 1) memory[physical(cpu->s[ES], destination_offset)] = (u8)cpu->r[AX];
+                else mem_write16(cpu->s[ES], destination_offset, cpu->r[AX]);
+                cpu->r[DI] = (u16)(cpu->r[DI] + delta);
+                break;
+            case 0xac:
+                if (width == 1) {
+                    struct operand accumulator = { 1, 0, 0, 0 };
+                    operand_write8(cpu, &accumulator, (u8)source);
+                } else cpu->r[AX] = source;
+                cpu->r[SI] = (u16)(cpu->r[SI] + delta);
+                break;
+            case 0xae:
+                (void)arithmetic(cpu, width == 1 ? (u8)cpu->r[AX] : cpu->r[AX],
+                                 destination, 7, width == 1);
+                cpu->r[DI] = (u16)(cpu->r[DI] + delta);
+                break;
+        }
+        if (repeat) {
+            --cpu->r[CX];
+            if ((opcode & 0xfe) == 0xa6 || (opcode & 0xfe) == 0xae) {
+                if ((repeat == 0xf3 && !(cpu->flags & FLAG_ZF)) ||
+                    (repeat == 0xf2 && (cpu->flags & FLAG_ZF))) break;
+            }
+        }
+    }
+}
+
 static void dos_interrupt(struct cpu *cpu, u8 vector)
 {
     u8 ah = (u8)(cpu->r[AX] >> 8);
@@ -270,6 +393,7 @@ static int step(struct cpu *cpu)
 {
     u8 opcode;
     int segment_override = -1;
+    u8 repeat = 0;
     struct operand rm;
     u8 modrm;
     u16 source;
@@ -281,9 +405,123 @@ static int step(struct cpu *cpu)
         else if (opcode == 0x2e) segment_override = CS;
         else if (opcode == 0x36) segment_override = SS;
         else if (opcode == 0x3e) segment_override = DS;
+        else if (opcode == 0xf2 || opcode == 0xf3) repeat = opcode;
+        else if (opcode == 0xf0) { }
         else break;
     }
+    if (opcode >= 0xa4 && opcode <= 0xaf && opcode != 0xa8 && opcode != 0xa9) {
+        string_instruction(cpu, opcode, segment_override, repeat);
+        return 1;
+    }
     if (opcode == 0x90) return 1;
+    if (opcode == 0xf4) {
+        cpu->halted = 1;
+        return 1;
+    }
+    if (opcode == 0xfa) { cpu->flags &= (u16)~FLAG_IF; return 1; }
+    if (opcode == 0xfb) { cpu->flags |= FLAG_IF; return 1; }
+    if (opcode == 0xf8) { cpu->flags &= (u16)~FLAG_CF; return 1; }
+    if (opcode == 0xf9) { cpu->flags |= FLAG_CF; return 1; }
+    if (opcode == 0xf5) { cpu->flags ^= FLAG_CF; return 1; }
+    if (opcode == 0xfc) { cpu->flags &= (u16)~FLAG_DF; return 1; }
+    if (opcode == 0xfd) { cpu->flags |= FLAG_DF; return 1; }
+    if (opcode == 0x9c) { push(cpu, cpu->flags); return 1; }
+    if (opcode == 0x9d) { cpu->flags = (u16)((pop(cpu) | 2u) & 0x0fd7u); return 1; }
+    if (opcode == 0x9e) {
+        cpu->flags = (u16)((cpu->flags & 0xff00u) | (cpu->r[AX] & 0x00d5u) | 2u);
+        return 1;
+    }
+    if (opcode == 0x9f) {
+        cpu->r[AX] = (u16)((cpu->r[AX] & 0x00ffu) | (cpu->flags & 0x00d5u) << 8);
+        return 1;
+    }
+    if (opcode == 0x60) {
+        u16 original_sp = cpu->r[SP];
+        push(cpu, cpu->r[AX]); push(cpu, cpu->r[CX]); push(cpu, cpu->r[DX]); push(cpu, cpu->r[BX]);
+        push(cpu, original_sp); push(cpu, cpu->r[BP]); push(cpu, cpu->r[SI]); push(cpu, cpu->r[DI]);
+        return 1;
+    }
+    if (opcode == 0x61) {
+        cpu->r[DI] = pop(cpu); cpu->r[SI] = pop(cpu); cpu->r[BP] = pop(cpu); (void)pop(cpu);
+        cpu->r[BX] = pop(cpu); cpu->r[DX] = pop(cpu); cpu->r[CX] = pop(cpu); cpu->r[AX] = pop(cpu);
+        return 1;
+    }
+    if (opcode == 0xc9) { cpu->r[SP] = cpu->r[BP]; cpu->r[BP] = pop(cpu); return 1; }
+    if (opcode == 0xc8) {
+        u16 allocation = fetch16(cpu);
+        u8 nesting = (u8)(fetch8(cpu) & 0x1f);
+        u8 level;
+        u16 frame;
+        push(cpu, cpu->r[BP]);
+        frame = cpu->r[SP];
+        for (level = 1; level < nesting; ++level) {
+            cpu->r[BP] = (u16)(cpu->r[BP] - 2);
+            push(cpu, mem_read16(cpu->s[SS], cpu->r[BP]));
+        }
+        if (nesting) push(cpu, frame);
+        cpu->r[BP] = frame;
+        cpu->r[SP] = (u16)(cpu->r[SP] - allocation);
+        return 1;
+    }
+    if (opcode == 0x9b) return 1;
+    if (opcode == 0xd7) {
+        cpu->r[AX] = (u16)((cpu->r[AX] & 0xff00u) |
+                    memory[physical(cpu->s[DS], (u16)(cpu->r[BX] + (u8)cpu->r[AX]))]);
+        return 1;
+    }
+    if (opcode >= 0xe4 && opcode <= 0xe7) {
+        (void)fetch8(cpu);
+        if (opcode == 0xe4) set_register8(cpu, 0, 0);
+        else if (opcode == 0xe5) cpu->r[AX] = 0;
+        return 1;
+    }
+    if (opcode >= 0xec && opcode <= 0xef) {
+        if (opcode == 0xec) set_register8(cpu, 0, 0);
+        else if (opcode == 0xed) cpu->r[AX] = 0;
+        return 1;
+    }
+    if (opcode == 0x27 || opcode == 0x2f || opcode == 0x37 || opcode == 0x3f) {
+        u8 al = (u8)cpu->r[AX];
+        u8 old_al = al;
+        u8 low_adjust = (u8)(((al & 0x0f) > 9) || (cpu->flags & FLAG_AF));
+        u8 high_adjust = (opcode == 0x27 || opcode == 0x2f) ?
+                         (u8)((old_al > 0x99) || (cpu->flags & FLAG_CF)) : low_adjust;
+        if (opcode == 0x27 || opcode == 0x2f) {
+            if (low_adjust) al = (u8)(opcode == 0x27 ? al + 6 : al - 6);
+            if (high_adjust) al = (u8)(opcode == 0x27 ? al + 0x60 : al - 0x60);
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_AF)) |
+                        (high_adjust ? FLAG_CF : 0) |
+                        (low_adjust ? FLAG_AF : 0));
+        } else {
+            u8 ah = (u8)(cpu->r[AX] >> 8);
+            if (low_adjust) {
+                ah = (u8)(opcode == 0x37 ? ah + 1 : ah - 1);
+                al = (u8)(opcode == 0x37 ? al - 6 : al + 6);
+            }
+            if (high_adjust) {
+                ah = (u8)(opcode == 0x37 ? ah + 0x10 : ah - 0x10);
+                al = (u8)(opcode == 0x37 ? al - 0x60 : al + 0x60);
+            }
+            cpu->r[AX] = (u16)(((u16)ah << 8) | al);
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_AF)) |
+                        (high_adjust ? FLAG_CF : 0) |
+                        (low_adjust ? FLAG_AF : 0));
+            cpu->r[AX] = (u16)((cpu->r[AX] & 0xff00u) | (al & 0x0fu));
+            return 1;
+        }
+        cpu->r[AX] = (u16)((cpu->r[AX] & 0xff00u) | al);
+        set_szp(cpu, al, 1);
+        return 1;
+    }
+    if (opcode == 0x06) { push(cpu, cpu->s[ES]); return 1; }
+    if (opcode == 0x07) { cpu->s[ES] = pop(cpu); return 1; }
+    if (opcode == 0x0e) { push(cpu, cpu->s[CS]); return 1; }
+    if (opcode == 0x16) { push(cpu, cpu->s[SS]); return 1; }
+    if (opcode == 0x17) { cpu->s[SS] = pop(cpu); return 1; }
+    if (opcode == 0x1e) { push(cpu, cpu->s[DS]); return 1; }
+    if (opcode == 0x1f) { cpu->s[DS] = pop(cpu); return 1; }
+    if (opcode == 0x68) { push(cpu, fetch16(cpu)); return 1; }
+    if (opcode == 0x6a) { push(cpu, (u16)(short)(signed char)fetch8(cpu)); return 1; }
     if (opcode >= 0xb8 && opcode <= 0xbf) {
         cpu->r[opcode - 0xb8] = fetch16(cpu);
         return 1;
@@ -314,9 +552,28 @@ static int step(struct cpu *cpu)
         cpu->flags = (u16)((cpu->flags & ~FLAG_CF) | carry);
         return 1;
     }
+    if (opcode >= 0x91 && opcode <= 0x97) {
+        u16 value = cpu->r[AX];
+        cpu->r[AX] = cpu->r[opcode - 0x90];
+        cpu->r[opcode - 0x90] = value;
+        return 1;
+    }
     if (opcode >= 0x70 && opcode <= 0x7f) {
         signed char displacement = (signed char)fetch8(cpu);
         if (condition(cpu, opcode & 15)) cpu->ip = (u16)(cpu->ip + displacement);
+        return 1;
+    }
+    if (opcode >= 0xe0 && opcode <= 0xe3) {
+        signed char displacement = (signed char)fetch8(cpu);
+        int take;
+        if (opcode == 0xe3) take = cpu->r[CX] == 0;
+        else {
+            --cpu->r[CX];
+            take = cpu->r[CX] != 0;
+            if (opcode == 0xe0) take = take && !(cpu->flags & FLAG_ZF);
+            else if (opcode == 0xe1) take = take && (cpu->flags & FLAG_ZF);
+        }
+        if (take) cpu->ip = (u16)(cpu->ip + displacement);
         return 1;
     }
     if (opcode == 0xe8) {
@@ -334,70 +591,139 @@ static int step(struct cpu *cpu)
         return 1;
     }
     if (opcode == 0xc3 || opcode == 0xc2) {
+        u16 adjustment = opcode == 0xc2 ? fetch16(cpu) : 0;
         cpu->ip = pop(cpu);
-        if (opcode == 0xc2) cpu->r[SP] = (u16)(cpu->r[SP] + fetch16(cpu));
+        cpu->r[SP] = (u16)(cpu->r[SP] + adjustment);
+        return 1;
+    }
+    if (opcode == 0x9a) {
+        u16 offset = fetch16(cpu);
+        u16 segment = fetch16(cpu);
+        push(cpu, cpu->s[CS]);
+        push(cpu, cpu->ip);
+        cpu->s[CS] = segment;
+        cpu->ip = offset;
+        return 1;
+    }
+    if (opcode == 0xea) {
+        cpu->ip = fetch16(cpu);
+        cpu->s[CS] = fetch16(cpu);
         return 1;
     }
     if (opcode == 0xcb || opcode == 0xca) {
+        u16 adjustment = opcode == 0xca ? fetch16(cpu) : 0;
         cpu->ip = pop(cpu);
         cpu->s[CS] = pop(cpu);
-        if (opcode == 0xca) cpu->r[SP] = (u16)(cpu->r[SP] + fetch16(cpu));
+        cpu->r[SP] = (u16)(cpu->r[SP] + adjustment);
         return 1;
     }
     if (opcode == 0xcd) {
         dos_interrupt(cpu, fetch8(cpu));
         return !cpu->failed;
     }
-    if (opcode == 0x9c) { push(cpu, cpu->flags); return 1; }
-    if (opcode == 0x9d) { cpu->flags = pop(cpu); return 1; }
-    if (opcode >= 0x91 && opcode <= 0x97) {
-        u16 value = cpu->r[AX];
-        cpu->r[AX] = cpu->r[opcode - 0x90];
-        cpu->r[opcode - 0x90] = value;
-        return 1;
-    }
-    if (opcode == 0x8c || opcode == 0x8e) {
+    if (opcode == 0x8c || opcode == 0x8e || opcode == 0x8d || opcode == 0xc4 || opcode == 0xc5) {
         modrm = fetch8(cpu);
         rm = decode_operand(cpu, modrm, segment_override);
         operation = (modrm >> 3) & 7;
-        if (operation > 3) return 0;
+        if (opcode == 0x8d) {
+            if (rm.is_register) return 0;
+            cpu->r[operation] = rm.offset;
+            return 1;
+        }
+        if (opcode == 0xc4 || opcode == 0xc5) {
+            if (rm.is_register) return 0;
+            cpu->r[operation] = mem_read16(rm.segment, rm.offset);
+            cpu->s[opcode == 0xc4 ? ES : DS] = mem_read16(rm.segment, (u16)(rm.offset + 2));
+            return 1;
+        }
+        if (operation > 3 || (opcode == 0x8e && operation == CS)) return 0;
         if (opcode == 0x8c) operand_write16(cpu, &rm, cpu->s[operation]);
         else if (operation != CS) cpu->s[operation] = operand_read16(cpu, &rm);
         return 1;
     }
-    if (opcode == 0x8b || opcode == 0x89 || opcode == 0x8a || opcode == 0x88 ||
-        opcode == 0x01 || opcode == 0x03 || opcode == 0x29 || opcode == 0x2b ||
-        opcode == 0x31 || opcode == 0x33 || opcode == 0x39 || opcode == 0x3b ||
-        opcode == 0x85) {
+    if ((opcode <= 0x3b && (opcode & 4) == 0 && (opcode & 7) <= 3) ||
+        (opcode >= 0x88 && opcode <= 0x8b) ||
+        opcode == 0x84 || opcode == 0x85 || opcode == 0x86 || opcode == 0x87) {
         modrm = fetch8(cpu);
         rm = decode_operand(cpu, modrm, segment_override);
         operation = (modrm >> 3) & 7;
-        if (opcode == 0x8a || opcode == 0x88) {
+        if (opcode >= 0x88 && opcode <= 0x8b) {
             struct operand regop = { 1, operation, 0, 0 };
-            if (opcode == 0x8a) operand_write8(cpu, &regop, operand_read8(cpu, &rm));
-            else operand_write8(cpu, &rm, operand_read8(cpu, &regop));
+            if (opcode == 0x88) operand_write8(cpu, &rm, operand_read8(cpu, &regop));
+            else if (opcode == 0x8a) operand_write8(cpu, &regop, operand_read8(cpu, &rm));
+            else if (opcode == 0x89) operand_write16(cpu, &rm, cpu->r[operation]);
+            else cpu->r[operation] = operand_read16(cpu, &rm);
             return 1;
         }
-        source = cpu->r[operation];
-        destination = operand_read16(cpu, &rm);
-        if (opcode == 0x8b) cpu->r[operation] = destination;
-        else if (opcode == 0x89) operand_write16(cpu, &rm, source);
-        else if (opcode == 0x01 || opcode == 0x03) {
-            u16 result = arithmetic(cpu, destination, source, 0, 0);
-            if (opcode == 0x01) operand_write16(cpu, &rm, result);
-            else cpu->r[operation] = arithmetic(cpu, source, destination, 0, 0);
-        } else if (opcode == 0x29 || opcode == 0x2b) {
-            u16 result = arithmetic(cpu, destination, source, 5, 0);
-            if (opcode == 0x29) operand_write16(cpu, &rm, result);
-            else cpu->r[operation] = arithmetic(cpu, source, destination, 5, 0);
-        } else if (opcode == 0x31 || opcode == 0x33) {
-            u16 result = arithmetic(cpu, destination, source, 6, 0);
-            if (opcode == 0x31) operand_write16(cpu, &rm, result);
-            else cpu->r[operation] = result;
-        } else if (opcode == 0x39 || opcode == 0x3b) {
-            (void)arithmetic(cpu, opcode == 0x39 ? destination : source,
-                             opcode == 0x39 ? source : destination, 7, 0);
-        } else (void)arithmetic(cpu, destination, source, 4, 0);
+        if (opcode == 0x84 || opcode == 0x85) {
+            if (opcode & 1) (void)arithmetic(cpu, operand_read16(cpu, &rm), cpu->r[operation], 4, 0);
+            else {
+                struct operand regop = { 1, operation, 0, 0 };
+                (void)arithmetic(cpu, operand_read8(cpu, &rm), operand_read8(cpu, &regop), 4, 1);
+            }
+            return 1;
+        }
+        if (opcode == 0x86 || opcode == 0x87) {
+            if (opcode & 1) {
+                source = cpu->r[operation];
+                destination = operand_read16(cpu, &rm);
+                operand_write16(cpu, &rm, source);
+                cpu->r[operation] = destination;
+            } else {
+                struct operand regop = { 1, operation, 0, 0 };
+                u8 byte = operand_read8(cpu, &regop);
+                operand_write8(cpu, &regop, operand_read8(cpu, &rm));
+                operand_write8(cpu, &rm, byte);
+            }
+            return 1;
+        }
+        if ((opcode & 2) != 0 && opcode <= 0x3b) {
+            struct operand regop = { 1, operation, 0, 0 };
+            int byte_operation = (opcode & 1) == 0;
+            u8 alu_operation = (opcode >> 3) & 7;
+            source = byte_operation ? operand_read8(cpu, &regop) : cpu->r[operation];
+            destination = byte_operation ? operand_read8(cpu, &rm) : operand_read16(cpu, &rm);
+            if (alu_operation == 7) {
+                (void)arithmetic(cpu, source, destination, 7, byte_operation);
+            } else if (opcode & 2) {
+                u16 result = arithmetic(cpu, source, destination, alu_operation, byte_operation);
+                if (byte_operation) operand_write8(cpu, &regop, (u8)result);
+                else cpu->r[operation] = result;
+            }
+            return 1;
+        }
+        if (opcode <= 0x3b) {
+            int byte_operation = (opcode & 1) == 0;
+            u8 alu_operation = (opcode >> 3) & 7;
+            source = byte_operation ? operand_read8(cpu, &(struct operand){ 1, operation, 0, 0 }) : cpu->r[operation];
+            destination = byte_operation ? operand_read8(cpu, &rm) : operand_read16(cpu, &rm);
+            if (alu_operation == 7) {
+                (void)arithmetic(cpu, destination, source, 7, byte_operation);
+            } else {
+                u16 result = arithmetic(cpu, destination, source, alu_operation, byte_operation);
+                if (byte_operation) operand_write8(cpu, &rm, (u8)result);
+                else operand_write16(cpu, &rm, result);
+            }
+        } else {
+            cpu->failed = 1;
+            return 0;
+        }
+        return !cpu->failed;
+    }
+    if (opcode == 0x80 || opcode == 0x81 || opcode == 0x82 || opcode == 0x83) {
+        modrm = fetch8(cpu);
+        operation = (modrm >> 3) & 7;
+        rm = decode_operand(cpu, modrm, segment_override);
+        if (opcode == 0x80 || opcode == 0x82) {
+            u8 immediate = fetch8(cpu);
+            u8 value = operand_read8(cpu, &rm);
+            u8 result = (u8)arithmetic(cpu, value, immediate, operation, 1);
+            if (operation != 7) operand_write8(cpu, &rm, result);
+        } else {
+            u16 immediate = opcode == 0x83 ? (u16)(short)(signed char)fetch8(cpu) : fetch16(cpu);
+            u16 result = arithmetic(cpu, operand_read16(cpu, &rm), immediate, operation, 0);
+            if (operation != 7) operand_write16(cpu, &rm, result);
+        }
         return !cpu->failed;
     }
     if (opcode == 0xc6 || opcode == 0xc7) {
@@ -406,6 +732,144 @@ static int step(struct cpu *cpu)
         rm = decode_operand(cpu, modrm, segment_override);
         if (opcode == 0xc6) operand_write8(cpu, &rm, fetch8(cpu));
         else operand_write16(cpu, &rm, fetch16(cpu));
+        return 1;
+    }
+    if (opcode == 0x80 || opcode == 0x81 || opcode == 0x82 || opcode == 0x83) return 0;
+    if (opcode == 0xc0 || opcode == 0xc1 || opcode == 0xd0 || opcode == 0xd1 ||
+        opcode == 0xd2 || opcode == 0xd3) {
+        modrm = fetch8(cpu);
+        operation = (modrm >> 3) & 7;
+        rm = decode_operand(cpu, modrm, segment_override);
+        if (opcode == 0xc0 || opcode == 0xd0 || opcode == 0xd2) {
+            u8 count = opcode == 0xd0 ? 1 : opcode == 0xd2 ? (u8)cpu->r[CX] : fetch8(cpu);
+            u8 value = operand_read8(cpu, &rm);
+            operand_write8(cpu, &rm, (u8)shift_value(cpu, value, operation, count, 1));
+        } else {
+            u8 count = opcode == 0xd1 ? 1 : opcode == 0xd3 ? (u8)cpu->r[CX] : fetch8(cpu);
+            u16 value = operand_read16(cpu, &rm);
+            operand_write16(cpu, &rm, shift_value(cpu, value, operation, count, 0));
+        }
+        return !cpu->failed;
+    }
+    if (opcode == 0xfe || opcode == 0xff) {
+        modrm = fetch8(cpu);
+        operation = (modrm >> 3) & 7;
+        rm = decode_operand(cpu, modrm, segment_override);
+        if (opcode == 0xfe && operation <= 1) {
+            u16 carry = (u16)(cpu->flags & FLAG_CF);
+            u8 value = operand_read8(cpu, &rm);
+            value = (u8)arithmetic(cpu, value, 1, operation == 0 ? 0 : 5, 1);
+            cpu->flags = (u16)((cpu->flags & ~FLAG_CF) | carry);
+            operand_write8(cpu, &rm, value);
+            return 1;
+        }
+        if (opcode == 0xff && operation <= 1) {
+            u16 carry = (u16)(cpu->flags & FLAG_CF);
+            u16 value = operand_read16(cpu, &rm);
+            value = arithmetic(cpu, value, 1, operation == 0 ? 0 : 5, 0);
+            cpu->flags = (u16)((cpu->flags & ~FLAG_CF) | carry);
+            operand_write16(cpu, &rm, value);
+            return 1;
+        }
+        if (opcode == 0xff && operation == 2) {
+            u16 target = operand_read16(cpu, &rm);
+            push(cpu, cpu->ip);
+            cpu->ip = target;
+            return 1;
+        }
+        if (opcode == 0xff && operation == 4) {
+            cpu->ip = operand_read16(cpu, &rm);
+            return 1;
+        }
+        if (opcode == 0xff && operation == 6) {
+            push(cpu, operand_read16(cpu, &rm));
+            return 1;
+        }
+        return 0;
+    }
+    if (opcode == 0xf6 || opcode == 0xf7) {
+        int byte_operation = opcode == 0xf6;
+        u32 product;
+        modrm = fetch8(cpu);
+        operation = (modrm >> 3) & 7;
+        rm = decode_operand(cpu, modrm, segment_override);
+        source = byte_operation ? operand_read8(cpu, &rm) : operand_read16(cpu, &rm);
+        if (operation == 0) {
+            destination = byte_operation ? fetch8(cpu) : fetch16(cpu);
+            (void)arithmetic(cpu, source, destination, 4, byte_operation);
+        } else if (operation == 2) {
+            if (byte_operation) operand_write8(cpu, &rm, (u8)~source);
+            else operand_write16(cpu, &rm, (u16)~source);
+        } else if (operation == 3) {
+            u16 result = arithmetic(cpu, 0, source, 5, byte_operation);
+            if (byte_operation) operand_write8(cpu, &rm, (u8)result);
+            else operand_write16(cpu, &rm, result);
+        } else if (operation == 4 && byte_operation) {
+            product = (u8)cpu->r[AX] * (u8)source;
+            cpu->r[AX] = (u16)product;
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_OF)) |
+                        ((product & 0xff00u) ? FLAG_CF | FLAG_OF : 0));
+        } else if (operation == 4) {
+            product = (u32)cpu->r[AX] * source;
+            cpu->r[AX] = (u16)product;
+            cpu->r[DX] = (u16)(product >> 16);
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_OF)) |
+                        (cpu->r[DX] ? FLAG_CF | FLAG_OF : 0));
+        } else if (operation == 5 && byte_operation) {
+            int signed_product = (signed char)cpu->r[AX] * (signed char)source;
+            cpu->r[AX] = (u16)signed_product;
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_OF)) |
+                        ((signed_product < -128 || signed_product > 127) ? FLAG_CF | FLAG_OF : 0));
+        } else if (operation == 5) {
+            int signed_product = (short)cpu->r[AX] * (short)source;
+            cpu->r[AX] = (u16)signed_product;
+            cpu->r[DX] = (u16)((u32)signed_product >> 16);
+            cpu->flags = (u16)((cpu->flags & ~(FLAG_CF | FLAG_OF)) |
+                        ((signed_product < -32768 || signed_product > 32767) ? FLAG_CF | FLAG_OF : 0));
+        } else if (operation == 6 && byte_operation) {
+            u16 dividend = cpu->r[AX];
+            if (!source || dividend / source > 0xffu) cpu->failed = 1;
+            else {
+                cpu->r[AX] = (u16)((dividend / source) | ((dividend % source) << 8));
+            }
+        } else if (operation == 6) {
+            u32 dividend = ((u32)cpu->r[DX] << 16) | cpu->r[AX];
+            if (!source || dividend / source > 0xffffu) cpu->failed = 1;
+            else {
+                cpu->r[AX] = (u16)(dividend / source);
+                cpu->r[DX] = (u16)(dividend % source);
+            }
+        } else if (operation == 7 && byte_operation) {
+            int dividend = (short)cpu->r[AX];
+            int divisor = (signed char)source;
+            int quotient;
+            if (!divisor) { cpu->failed = 1; return 0; }
+            quotient = dividend / divisor;
+            if (quotient < -128 || quotient > 127) cpu->failed = 1;
+            else cpu->r[AX] = (u16)(((dividend % divisor) & 0xff) << 8 | (quotient & 0xff));
+        } else if (operation == 7) {
+            int dividend = (int)(((u32)cpu->r[DX] << 16) | cpu->r[AX]);
+            int divisor = (short)source;
+            int quotient;
+            if (!divisor) { cpu->failed = 1; return 0; }
+            if (dividend == (-2147483647 - 1) && divisor == -1) {
+                cpu->failed = 1;
+                return 0;
+            }
+            quotient = dividend / divisor;
+            if (quotient < -32768 || quotient > 32767) cpu->failed = 1;
+            else {
+                cpu->r[AX] = (u16)quotient;
+                cpu->r[DX] = (u16)(dividend % divisor);
+            }
+        } else return 0;
+        return !cpu->failed;
+    }
+    if (opcode == 0xa8 || opcode == 0xa9) {
+        if (opcode == 0xa8) {
+            struct operand accumulator = { 1, 0, 0, 0 };
+            (void)arithmetic(cpu, operand_read8(cpu, &accumulator), fetch8(cpu), 4, 1);
+        } else (void)arithmetic(cpu, cpu->r[AX], fetch16(cpu), 4, 0);
         return 1;
     }
     if (opcode >= 0xa0 && opcode <= 0xa3) {
@@ -420,15 +884,41 @@ static int step(struct cpu *cpu)
         else mem_write16(segment, offset, cpu->r[AX]);
         return 1;
     }
-    if (opcode == 0x05 || opcode == 0x0d || opcode == 0x25 || opcode == 0x2d ||
-        opcode == 0x35 || opcode == 0x3d) {
-        u16 immediate = fetch16(cpu);
-        operation = opcode == 0x05 ? 0 : opcode == 0x0d ? 1 :
-                    opcode == 0x25 ? 4 : opcode == 0x2d ? 5 :
-                    opcode == 0x35 ? 6 : 7;
-        source = arithmetic(cpu, cpu->r[AX], immediate, operation, 0);
-        if (operation != 7) cpu->r[AX] = source;
+    if (opcode == 0x98) {
+        cpu->r[AX] = (u16)(short)(signed char)cpu->r[AX];
         return 1;
+    }
+    if (opcode == 0x99) {
+        cpu->r[DX] = (cpu->r[AX] & 0x8000u) ? 0xffffu : 0;
+        return 1;
+    }
+    if (opcode == 0xd4 || opcode == 0xd5) {
+        u8 base = fetch8(cpu);
+        if (!base) return 0;
+        if (opcode == 0xd4) {
+            u8 quotient = (u8)cpu->r[AX] / base;
+            u8 remainder = (u8)cpu->r[AX] % base;
+            cpu->r[AX] = (u16)(((u16)quotient << 8) | remainder);
+        } else {
+            u8 al = (u8)cpu->r[AX];
+            u8 ah = (u8)(cpu->r[AX] >> 8);
+            cpu->r[AX] = (u16)((u16)(al + ah * base) & 0xffu);
+        }
+        set_szp(cpu, (u8)cpu->r[AX], 1);
+        return 1;
+    }
+    if (opcode <= 0x3d && ((opcode & 7) == 4 || (opcode & 7) == 5)) {
+        int byte_operation = (opcode & 1) == 0;
+        u16 immediate = byte_operation ? fetch8(cpu) : fetch16(cpu);
+        struct operand accumulator = { 1, 0, 0, 0 };
+        operation = (opcode >> 3) & 7;
+        source = arithmetic(cpu, byte_operation ? operand_read8(cpu, &accumulator) : cpu->r[AX],
+                            immediate, operation, byte_operation);
+        if (operation != 7) {
+            if (byte_operation) operand_write8(cpu, &accumulator, (u8)source);
+            else cpu->r[AX] = source;
+        }
+        return !cpu->failed;
     }
     return 0;
 }
